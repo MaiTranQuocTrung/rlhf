@@ -1,13 +1,18 @@
 import torch
+import torch.nn.functional as F
 from torch.utils.data import TensorDataset, DataLoader
 from torch.nn.utils.rnn import pad_sequence
 from helper_functions import reward_model
+
+
+def _optimizer_params(optimizer):
+    return [p for group in optimizer.param_groups for p in group["params"]]
+
 
 def train_model(
         prompts,
         model,
         ref_model,
-        # reward_model,
         tokenizer,
         optim_policy_network,
         optim_value_network,
@@ -15,20 +20,28 @@ def train_model(
         n_epochs: int = 10,
         mini_batch_size: int = 8,
         clip_coef: float = 0.2,
-        gamma: float = 0.99,
+        gamma: float = 1.0,
         lamda: float = 0.95,
         kl_coef: float = 0.1,
-        entropy_coef: float = 0.05,
+        entropy_coef: float = 0.0,
+        vf_coef: float = 0.1,
         verbose: bool = True,
 ):
     """ This function takes in a LLM and trains it with a reward function neural net"""
+
+    device = next(model.parameters()).device
+    was_training = model.training
+    # Dropout must be off while collecting rollouts; otherwise generate() and the
+    # old-logprob forward see different masks and PPO ratios become garbage.
+    model.eval()
+    ref_model.eval()
 
     # loop through "env"
     episode = []
     for prompt_text in prompts:
 
         inputs = tokenizer(prompt_text, return_tensors="pt")
-        inputs = inputs.to(next(model.parameters()).device)
+        inputs = inputs.to(device)
         prompt_length = inputs.input_ids.shape[1]
 
         with torch.no_grad():
@@ -60,18 +73,21 @@ def train_model(
         with torch.no_grad():
             logits, _, old_values = model(generated_sequence)
             # we squeeze here to remove the batch dimension which is useless
-            logits = logits.squeeze(0)
-            old_values = old_values.squeeze()
+            logits = logits.squeeze(0).float()
+            old_values = old_values.squeeze().float()
 
             # for KL divergence
             ref_logits, _, _ = ref_model(generated_sequence)
-            ref_logits = ref_logits.squeeze(0)
+            ref_logits = ref_logits.squeeze(0).float()
 
         # we are looping through only the actions generated not the prompt
         generated_actions = generated_sequence[0, prompt_length:]  # this stores the full response sequence
         num_actions = len(generated_actions)
+        if num_actions == 0:
+            continue
 
         prompt_trajectory = []
+        total_kl_stat = 0.0
         for t in range(num_actions):
             # state: The prompt + whatever words we generated before step t
             state_ids = generated_sequence[0, :prompt_length + t]
@@ -86,27 +102,28 @@ def train_model(
             dist = torch.distributions.Categorical(logits=step_logits)
             log_prob = dist.log_prob(action).detach()
 
-            # calculate KL divergence here
+            # Analytic per-token KL(π || π_ref) — always >= 0, unlike the
+            # single-sample logπ(a)-logπ_ref(a) estimate which often goes negative
+            # and accidentally rewards entropy / randomness.
             ref_step_logits = ref_logits[idx]
-            ref_dist = torch.distributions.Categorical(logits=ref_step_logits)
-            ref_log_prob = ref_dist.log_prob(action).detach()
-            kl_penalty = log_prob.item() - ref_log_prob.item()
+            log_p = F.log_softmax(step_logits, dim=-1)
+            log_q = F.log_softmax(ref_step_logits, dim=-1)
+            kl_penalty = torch.sum(torch.exp(log_p) * (log_p - log_q)).item()
 
             # V(s)
             old_value = old_values[idx].detach()
 
-            # append sparse rewards, 0 for intermediate words, reward for last word
+            # append sparse rewards, 0 for intermediate words, score for last word
             base_reward = final_reward if t == num_actions - 1 else 0.0
 
             # subtract the penalty from the reward as a way to punish deviation
-            if verbose:
-                if kl_coef * kl_penalty != 0:
-                    print("Successfully altered model")
-            step_reward = base_reward - (kl_coef * kl_penalty)
+            kl_weighted_pen = kl_coef * kl_penalty
+            total_kl_stat += kl_weighted_pen
+            step_reward = base_reward - kl_weighted_pen
 
             prompt_trajectory.append(
                 (state_ids.clone().detach(), state_text, action.item(), step_reward, log_prob.item(), old_value.item()))
-
+        if verbose: print(f"KL Divergence sum over all actions: {total_kl_stat}")
         # calculate GAE
         next_value = 0.0  # V(s')
         next_advantage = 0.0  # A(s')
@@ -115,7 +132,7 @@ def train_model(
         for (_, _, _, reward, _, old_value) in reversed(prompt_trajectory):
             # V(s)
             current_value = old_value
-            # delta = r + gamma * V(s) - V(s')
+            # delta = r + gamma * V(s') - V(s)
             delta = reward + (gamma * next_value) - current_value
             # gae = delta + gamma * lambda * A(s')
             advantage = delta + gamma * lamda * next_advantage
@@ -140,6 +157,11 @@ def train_model(
                 prompt_returns[i]
             ))
 
+    if not episode:
+        if was_training:
+            model.train()
+        return
+
     # extract from episode and put into a dataloader
     actions = torch.tensor([action for _, action, _, _, _, _ in episode], dtype=torch.long)
     old_log_probs = torch.tensor([log_prob for _, _, log_prob, _, _, _ in episode], dtype=torch.float32)
@@ -158,13 +180,15 @@ def train_model(
     dataset = TensorDataset(padded_states, actions, old_log_probs, old_vals, advantages, returns)
 
     # now we train our network
+    model.train()
+    policy_params = _optimizer_params(optim_policy_network)
+    value_params = _optimizer_params(optim_value_network)
+
     for j in range(n_epochs):
         dataloader = DataLoader(dataset, batch_size=mini_batch_size, shuffle=True)
         for batch in dataloader:
             # Unpack the exact mini-batch instantly
             mb_states, mb_actions, mb_old_log_probs, mb_old_values, mb_advantages, mb_returns = batch
-
-            device = next(model.parameters()).device
 
             # Move all 6 tensors to the GPU if available
             mb_states = mb_states.to(device)
@@ -179,8 +203,10 @@ def train_model(
 
             # Get logits and values
             outputs, _, values = model(input_ids=mb_states, attention_mask=attention_mask)
-            logits = outputs
-            values = values.squeeze(-1)  # remove batch size
+            logits = outputs.float()
+            values = values.float()
+            if values.ndim == 3:
+                values = values.squeeze(-1)
 
             last_token_indices = attention_mask.sum(dim=1) - 1
 
@@ -195,30 +221,36 @@ def train_model(
             dist = torch.distributions.Categorical(logits=step_logits)
             new_log_probs = dist.log_prob(mb_actions)
             entropy = dist.entropy()
-            weighted_entropy = entropy_coef * entropy
 
             # calculate the clipped advantage then policy loss
-            ratio = torch.exp(new_log_probs - mb_old_log_probs)
+            # clamp log-ratio so fp16/bf16 noise cannot explode the ratio
+            log_ratio = torch.clamp(new_log_probs - mb_old_log_probs, -20.0, 20.0)
+            ratio = torch.exp(log_ratio)
             non_clipped_sug = mb_advantages * ratio
             clipped_sug = torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef) * mb_advantages
-            loss_policy = -(torch.min(clipped_sug, non_clipped_sug) + weighted_entropy).mean()
+            loss_policy = -(torch.min(clipped_sug, non_clipped_sug).mean() + entropy_coef * entropy.mean())
 
             # calculate clipped value for value network
-            value_loss_unclipped = torch.nn.functional.mse_loss(state_values, mb_returns, reduction='none')
+            value_loss_unclipped = F.mse_loss(state_values, mb_returns, reduction='none')
             value_clipped = mb_old_values + torch.clamp(state_values - mb_old_values, -clip_coef, clip_coef)
-            value_loss_clipped = torch.nn.functional.mse_loss(value_clipped, mb_returns, reduction='none')
+            value_loss_clipped = F.mse_loss(value_clipped, mb_returns, reduction='none')
             loss_value = torch.max(value_loss_unclipped, value_loss_clipped).mean()
 
-
+            total_loss = loss_policy + (vf_coef * loss_value)
             optim_policy_network.zero_grad()
             optim_value_network.zero_grad()
-            loss_policy.backward(retain_graph=True)
-            loss_value.backward()
+
+            total_loss.backward()
+
+            torch.nn.utils.clip_grad_norm_(policy_params, 0.5)
+            torch.nn.utils.clip_grad_norm_(value_params, 0.5)
+
             optim_policy_network.step()
             optim_value_network.step()
-            if verbose: print("Finish optimizing and updating")
 
+        print(f"Optimized for epoch {j}")
 
-
-
-
+    if was_training:
+        model.train()
+    else:
+        model.eval()
