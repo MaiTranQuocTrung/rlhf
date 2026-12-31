@@ -1,195 +1,125 @@
-# rlhf
+# Python generation with PPO
 
-Train a causal LLM with **Proximal Policy Optimization (PPO)** against a programmatic reward for Python code generation.
+Train [SmolLM-135M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM-135M-Instruct)
+to produce short, compilable Python answers. The trainer updates LoRA adapters and a
+value head using clipped Proximal Policy Optimization (PPO). A frozen copy of the
+initial model supplies the KL penalty.
 
-The policy is a small instruction model (`SmolLM-135M-Instruct`) with a value head and LoRA adapters. A frozen reference copy keeps the policy from drifting too far from the pretrained prior.
+## Run
 
----
-
-## Algorithm
-
-Each call to `train_model` runs one PPO outer step:
-
-```text
-for each prompt
-  1. Sample a completion from the current policy  π_θ  (token-level MDP)
-  2. Score the completion with reward_model()      → sparse terminal reward r
-  3. For every generated token t:
-       - store state prefix, action a_t, log π_θ(a_t|s_t), V(s_t)
-       - subtract KL penalty:  r_t = r·1[last] − β · KL(π_θ(·|s_t) ‖ π_ref(·|s_t))
-  4. Compute GAE advantages Â_t and returns R_t
-normalize advantages over the collected batch
-for n_epochs
-  minibatch PPO update on policy + value head
-```
-
-### Design choices
-
-| Piece | Behavior |
-| --- | --- |
-| **State** | Prompt + tokens generated so far (prefix) |
-| **Action** | Next token |
-| **Reward** | Sparse: full score on the last token only; intermediate tokens get `0` minus KL |
-| **KL penalty** | Analytic per-token `KL(π ‖ π_ref)`, always ≥ 0 |
-| **Advantage** | GAE(λ) with advantage whitening before the update |
-| **Policy loss** | Clipped PPO surrogate − entropy bonus |
-| **Value loss** | Clipped MSE, weighted by `vf_coef` |
-| **Rollouts** | Collected in `eval()` so dropout cannot desync sampling from old log-probs |
-
-### Reward model
-
-`helper_functions.reward_model` scores generated text in `[-1, 1]`:
-
-- prefers fenced ` ```python ` blocks
-- rewards successful `ast.parse`
-- small bonus for longer substantive code
-- runs the code with a timeout; success / hang / error adjust the score
-
----
-
-## Project layout
-
-| File | Role |
-| --- | --- |
-| `main.py` | Loads model, dataset, optimizers; outer training loop |
-| `PPO.py` | `train_model(...)` — rollout, GAE, PPO update |
-| `helper_functions.py` | `reward_model`, `format_prompt` |
-
----
-
-## API: `train_model`
-
-```python
-from PPO import train_model
-
-train_model(
-    prompts,
-    model,
-    ref_model,
-    tokenizer,
-    optim_policy_network,
-    optim_value_network,
-    # optional hyperparameters below
-)
-```
-
-### Required arguments
-
-| Argument | Type | Description |
-| --- | --- | --- |
-| `prompts` | `list[str]` | Batch of already-formatted prompt strings (use `format_prompt`) |
-| `model` | `AutoModelForCausalLMWithValueHead` | Trainable policy + value head (e.g. LoRA) |
-| `ref_model` | same architecture | Frozen copy of the initial policy for KL |
-| `tokenizer` | `PreTrainedTokenizer` | Must have `pad_token` set |
-| `optim_policy_network` | `torch.optim.Optimizer` | Optimizer over non-`v_head` trainable params |
-| `optim_value_network` | `torch.optim.Optimizer` | Optimizer over `v_head` params |
-
-`train_model` mutates `model` in place and returns `None`.
-
-### Hyperparameters
-
-| Name | Default | Used in `main.py` | Meaning |
-| --- | --- | --- | --- |
-| `max_token` | `100` | `256` | Max new tokens to generate per prompt |
-| `n_epochs` | `10` | `1` | PPO epochs over the collected rollout batch |
-| `mini_batch_size` | `8` | `2` | Minibatch size for the update loop |
-| `clip_coef` | `0.2` | `0.2` | PPO clip ε for policy ratio and value clipping |
-| `gamma` | `1.0` | `1.0` | Discount. Keep at `1.0` for token-level LLM PPO — values `< 1` erase a sparse terminal reward over long sequences |
-| `lamda` | `0.95` | *(default)* | GAE λ (bias–variance tradeoff) |
-| `kl_coef` | `0.1` | `0.05` | Weight β on per-token KL penalty in the reward |
-| `entropy_coef` | `0.0` | `0.0` | Entropy bonus. Leave at `0` unless you need extra exploration |
-| `vf_coef` | `0.1` | *(default)* | Value-loss weight in `loss = L_policy + vf_coef · L_value` |
-| `verbose` | `True` | *(default)* | Print prompts, generations, rewards, and KL sums |
-
-### Optimizer / model settings (outside `train_model`)
-
-These live in `main.py` but strongly affect training:
-
-| Setting | Value | Notes |
-| --- | --- | --- |
-| Policy / value LR | `1e-5` | Adam on LoRA + value head |
-| `torch_dtype` | `bfloat16` | Prefer over `float16` for stable Adam updates |
-| `lora_dropout` | `0.0` | Nonzero dropout breaks old-logprob consistency |
-| Outer batch size | `3` | Number of prompts passed into each `train_model` call |
-
-### Minimal call example
-
-```python
-import copy
-import torch
-from peft import LoraConfig
-from transformers import AutoTokenizer
-from trl.experimental.ppo import AutoModelForCausalLMWithValueHead
-
-from helper_functions import format_prompt
-from PPO import train_model
-
-model_id = "HuggingFaceTB/SmolLM-135M-Instruct"
-tokenizer = AutoTokenizer.from_pretrained(model_id)
-tokenizer.pad_token = tokenizer.eos_token
-
-lora_config = LoraConfig(
-    r=16, lora_alpha=32, target_modules=["q_proj", "v_proj"],
-    lora_dropout=0.0, bias="none", task_type="CAUSAL_LM",
-)
-
-model = AutoModelForCausalLMWithValueHead.from_pretrained(
-    model_id, peft_config=lora_config, device_map="auto",
-    torch_dtype=torch.bfloat16,
-)
-model.v_head.to(next(model.pretrained_model.parameters()).device)
-
-ref_model = copy.deepcopy(model)
-ref_model.eval()
-for p in ref_model.parameters():
-    p.requires_grad = False
-
-policy_params = [p for n, p in model.named_parameters() if "v_head" not in n and p.requires_grad]
-value_params = [p for n, p in model.named_parameters() if "v_head" in n and p.requires_grad]
-optim_policy = torch.optim.Adam(policy_params, lr=1e-5)
-optim_value = torch.optim.Adam(value_params, lr=1e-5)
-
-system_prompt = "You are an expert Python programmer. ..."
-prompts = [format_prompt("Write a function that adds two numbers.", tokenizer, system_prompt)]
-
-train_model(
-    prompts=prompts,
-    model=model,
-    ref_model=ref_model,
-    tokenizer=tokenizer,
-    optim_policy_network=optim_policy,
-    optim_value_network=optim_value,
-    n_epochs=1,
-    max_token=256,
-    kl_coef=0.05,
-    gamma=1.0,
-    mini_batch_size=2,
-    clip_coef=0.2,
-    entropy_coef=0.0,
-)
-```
-
-### Calling tips
-
-1. **Format prompts first** with `format_prompt` so the chat template and system prompt are applied.
-2. **Freeze `ref_model` once** at init (deepcopy before any PPO steps). Do not update it during training.
-3. **Split optimizers** — policy optimizer owns LoRA/backbone grads; value optimizer owns `v_head` only.
-4. **Keep `gamma=1.0`** for long completions; otherwise the terminal code reward vanishes.
-5. **Start conservative** — `kl_coef` around `0.05`, `entropy_coef=0`, `n_epochs=1`, LR `1e-5`.
-6. **Watch logs** — rising KL with falling reward usually means the policy is drifting; increase `kl_coef` or lower LR.
-
----
-
-## Run training
+Use a virtual environment with PyTorch for your CPU or GPU. The code was tested
+with Python 3.14, PyTorch 2.13, Transformers 5.15, TRL 1.10, PEFT 0.20 and Datasets 5.0.
+TRL's value-head wrapper lives under `trl.experimental.ppo`.
 
 ```bash
-python main.py
+python -m pip install torch transformers peft trl datasets
+python -m unittest -v
+python main.py --num-prompts 48 --eval-prompts 32 --max-tokens 96
 ```
 
-`main.py` loads a short-prompt subset of [`iamtarun/python_code_instructions_18k_alpaca`](https://huggingface.co/datasets/iamtarun/python_code_instructions_18k_alpaca) and repeatedly calls `train_model` on batches of 3 prompts.
+The tests run offline. The first training run downloads the model and the
+[Python instruction dataset](https://huggingface.co/datasets/iamtarun/python_code_instructions_18k_alpaca).
+The loader keeps instructions under 20 words, includes their input when present
+(up to 300 characters), removes duplicate tasks, and shuffles with a fixed seed.
+It holds out the evaluation prompts before taking the training subset.
 
-### Suggested stack
+`python main.py` uses 1,000 training prompts, 16 evaluation prompts, 8 prompts per
+rollout batch and up to 128 new tokens per answer. Set `--verbose` to inspect
+answers, `--eval-prompts 0` to skip evaluation, or `--help` for all options.
+Reduce `--mini-batch-size` to save memory during updates and `--batch-size` to
+save memory during sampling. CPU uses float32. CUDA uses bfloat16 when supported.
 
-- Python 3.10+
-- PyTorch with CUDA (bf16-capable GPU recommended)
-- `transformers`, `peft`, `trl`, `datasets`
+## Evaluate and reuse the policy
+
+Before and after training, the trainer samples answers to the same held-out
+prompts with the same seed and generation settings. **Valid** counts answers
+containing substantive Python that compiles. **Code only** counts answers with
+one valid Python block and no surrounding text. A small run checks the pipeline.
+Use more held-out prompts and several seeds to estimate how well it generalizes.
+
+Each training line reports the mean terminal reward, valid fraction, mean KL per
+generated token and mean response length for the rollouts collected **before**
+that update. Increasing KL alongside falling validation scores can indicate
+excessive policy drift.
+
+The output directory (default `outputs/python-ppo`) contains the inference adapter
+and tokenizer. The value head and optimizer state are omitted. Load the adapter
+on its original base model and use the same assistant prefix as training.
+
+```python
+from peft import PeftModel
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+from helper_functions import PYTHON_PREFIX, format_prompt
+from main import MODEL_ID, SYSTEM_PROMPT
+from PPO import sample_responses
+
+path = "outputs/python-ppo"
+tokenizer = AutoTokenizer.from_pretrained(path)
+base = AutoModelForCausalLM.from_pretrained(MODEL_ID)
+model = PeftModel.from_pretrained(base, path).eval()
+task = "Write a function to reverse a string."
+prompt = format_prompt(task, tokenizer, SYSTEM_PROMPT) + PYTHON_PREFIX
+_, _, _, answers = sample_responses([prompt], model, tokenizer, 128, 0.7)
+print(answers[0])
+```
+
+## Syntax reward
+
+The assistant prompt ends with an opening Python fence so the model can start
+writing code immediately. The scorer includes that fence when checking the
+answer. Only newly generated tokens receive policy gradients.
+
+`helper_functions.score_python` parses and compiles the first Python or
+unlabelled code block, or raw Python if there are no fences. It never executes
+generated code. Compilation catches scope errors such as a top-level return.
+The scorer requires a substantive operation such as assignment, a call or a
+return. A comment, isolated name, docstring or pass-only definition fails.
+
+| Answer | Terminal reward |
+| --- | ---: |
+| One valid Python block, no extra text | 1.0 |
+| One valid unlabelled or py block | 0.9 |
+| Valid raw Python | 0.8 |
+| A valid block with extra text | 0.5 |
+| Empty, trivial, malformed, unclosed or invalid | −1.0 to −0.6 |
+
+This is a syntax signal. A valid answer can still be irrelevant, unsafe to run,
+or incorrect for the task. Review generated code before using it.
+
+## PPO implementation
+
+`PPO.train_model(prompts, model, ref_model, tokenizer, optim_policy_network,
+optim_value_network, ...)` updates the policy and critic in place and returns
+the rollout metrics. Pass formatted chat prompts, a TRL causal LM with a value
+head, its frozen reference, and separate optimizers for LoRA and the value head.
+The tokenizer must define pad and EOS tokens.
+
+1. Sample a left-padded batch with dropout off. Disable top-k and top-p filtering
+   and use the same temperature for sampling, old and updated policies, and KL.
+2. Score all generated tokens with shifted causal logits. Use attention masks
+   and explicit positions to preserve real EOS tokens in prompts even when
+   EOS is also the padding ID. Include the first sampled EOS and exclude padding.
+3. Subtract the analytic KL divergence from the reference at each step and add
+   the Python reward at the last action. Compute generalized advantage estimates
+   (GAE) separately for each response. Normalize over active tokens when the
+   batch has variance.
+4. Shuffle sequences each epoch. Optimize the clipped policy surrogate and
+   clipped value MSE on generated positions. Dropout stays off during gradient
+   updates. The critic starts at zero and each optimizer clips gradient norm at 0.5.
+
+| Parameter | Default | Purpose |
+| --- | ---: | --- |
+| `max_token` | 128 | Maximum generated tokens per response |
+| `temperature` | 0.7 | Sampling and scoring temperature |
+| `n_epochs` | 2 | Passes over each rollout batch |
+| `mini_batch_size` | 2 | Sequences per optimizer step |
+| `clip_coef` | 0.2 | Policy ratio and value clipping |
+| `gamma`, `lamda` | 1.0 each | Propagate terminal reward to the earliest tokens without decay |
+| `kl_coef` | 0.05 | Per-token KL penalty weight |
+| `entropy_coef` | 0.0 | Optional entropy bonus weight |
+| `vf_coef` | 0.1 | Value loss weight |
+| `verbose` | False | Print prompts, responses and scores |
+
+`main.py` uses Adam at 2e-4 for the rank-16 query and value projection adapters
+and 1e-4 for the value head.

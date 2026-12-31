@@ -1,49 +1,60 @@
-import ast, re, builtins, threading
+import ast
+import re
+import warnings
+from typing import NamedTuple
 
-def reward_model(generated_text: str) -> float:
 
-    source_code, has_format = None, False
-    for pattern in (r"```python[ \t]*\n(.*?)```", r"```[ \t]*\n(.*?)```"):
-        blocks = re.findall(pattern, generated_text, re.DOTALL)
-        if blocks:
-            source_code = max(blocks, key=len).strip() or None
-            has_format = True
-            break
-    if source_code is None:
-        source_code = generated_text.strip() or None
-    if source_code is None:
-        return -1.0
+class PythonScore(NamedTuple):
+    reward: float
+    valid: bool
 
-    reward = 0.10 if has_format else 0.0
 
+PYTHON_PREFIX = "```python\n"
+_FENCE = re.compile(r"```(?:python|py)?[ \t]*\r?\n(.*?)```", re.IGNORECASE | re.DOTALL)
+
+
+def score_python(generated_text: str) -> PythonScore:
+    """Check one Python answer without importing or running generated code."""
+    text = generated_text.strip()
+    block = _FENCE.search(text)
+    if block:
+        source = block[1].strip("\r\n")
+    elif "```" in text:
+        return PythonScore(-0.8, False)
+    else:
+        # Keep leading indentation so an unexpected indent remains an error.
+        source = generated_text.strip("\r\n")
+
+    if not source.strip():
+        return PythonScore(-1.0, False)
 
     try:
-        ast.parse(source_code)
-    except SyntaxError as e:
-        lines = source_code.splitlines()
-        if lines and e.lineno:
-            reward += 0.10 * ((e.lineno - 1) / max(len(lines), 1))
-        return max(-1.0, reward - 0.40)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(source)
+            # Parsing alone accepts e.g. 'return' outside a function.
+            compile(tree, "<response>", "exec", dont_inherit=True)
+    except SyntaxError as error:
+        progress = ((error.lineno or 1) - 1) / max(1, len(source.splitlines()))
+        return PythonScore(-0.9 + 0.3 * min(progress, 1.0), False)
+    except (ValueError, OverflowError, RecursionError):
+        return PythonScore(-1.0, False)
 
-    reward += 0.60
+    # Reject empty suites, prose parsed as identifiers/strings and pass-only stubs.
+    useful = (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Call, ast.Return,
+              ast.Yield, ast.YieldFrom, ast.Raise, ast.Assert, ast.Delete)
+    if not any(isinstance(node, useful) for node in ast.walk(tree)):
+        return PythonScore(-0.7, False)
 
-    substantive = [l for l in source_code.splitlines() if l.strip() and not l.strip().startswith("#")]
-    if len(substantive) >= 3:
-        reward += 0.10
+    if block is None:
+        return PythonScore(0.8, True)
+    if block.span() != (0, len(text)):
+        return PythonScore(0.5, True)
+    return PythonScore(1.0 if text.lower().startswith("```python") else 0.9, True)
 
-    result = {"status": "pending"}
-    def _run():
-        try:
-            exec(compile(source_code, "<generated>", "exec"), {"__builtins__": builtins})
-            result["status"] = "ok"
-        except Exception:
-            result["status"] = "error"
-    t = threading.Thread(target=_run, daemon=True)
-    t.start()
-    t.join(timeout=3.0)
-    reward += -0.10 if t.is_alive() else (0.20 if result["status"] == "ok" else 0.0)
 
-    return max(-1.0, min(1.0, reward))
+def reward_model(generated_text: str) -> float:
+    return score_python(generated_text).reward
 
 
 def format_prompt(text, tokenizer, system_prompt):
@@ -52,7 +63,5 @@ def format_prompt(text, tokenizer, system_prompt):
         {"role": "user", "content": text},
     ]
     return tokenizer.apply_chat_template(
-        messages,
-        tokenize=False,
-        add_generation_prompt=True
+        messages, tokenize=False, add_generation_prompt=True
     )
